@@ -1,5 +1,6 @@
 package app.filebrowser.personale
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
@@ -38,6 +39,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -53,13 +55,20 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.RepeatModeUtil
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -230,27 +239,37 @@ private fun ZoomableImage(file: File, onTap: () -> Unit) {
 }
 
 /**
- * Lettore di video e musica (Media3/ExoPlayer) con i file dello stesso tipo della cartella come elenco di
- * riproduzione: i pulsanti avanti e indietro passano al file successivo o precedente. Si ferma quando l'app esce
- * dallo schermo: niente riproduzione in background.
+ * Lettore video (Media3/ExoPlayer) con i video della cartella come elenco di riproduzione: i pulsanti avanti e
+ * indietro passano al file successivo o precedente. Si ferma quando l'app esce dallo schermo.
  */
 @OptIn(UnstableApi::class)
 @Composable
-fun MediaPlayerScreen(items: List<FileEntry>, startIndex: Int, isVideo: Boolean, onClose: () -> Unit) {
+fun VideoPlayerScreen(items: List<FileEntry>, startIndex: Int, onClose: () -> Unit) {
     val context = LocalContext.current
     val player = remember(items) {
         ExoPlayer.Builder(context).build().apply {
+            // Mette in pausa l'eventuale musica in background.
+            setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                true
+            )
+            setHandleAudioBecomingNoisy(true)
             setMediaItems(items.map { MediaItem.fromUri(Uri.fromFile(it.file)) }, startIndex, 0L)
             prepare()
             playWhenReady = true
         }
     }
     var title by remember(items) { mutableStateOf(items.getOrNull(startIndex)?.name.orEmpty()) }
+    var playing by remember(items) { mutableStateOf(false) }
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 title = items.getOrNull(player.currentMediaItemIndex)?.name.orEmpty()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -278,21 +297,114 @@ fun MediaPlayerScreen(items: List<FileEntry>, startIndex: Int, isVideo: Boolean,
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = true
-                    if (!isVideo) {
-                        // Per la musica i controlli restano sempre visibili.
-                        controllerShowTimeoutMs = 0
-                        controllerHideOnTouch = false
-                    }
                 }
+            },
+            // Lo schermo non va in standby finché il video è in riproduzione.
+            update = { it.keepScreenOn = playing }
+        )
+        ViewerBar(title = title, onClose = onClose, modifier = Modifier.align(Alignment.TopCenter))
+    }
+}
+
+/**
+ * Lettore musicale: comanda il lettore di [PlaybackService], così la musica continua anche con l'app in background o
+ * lo schermo spento. L'elenco di riproduzione sono i brani della cartella; il pulsante di ripetizione ripete il
+ * brano in corso. Il pulsante indietro chiude il lettore e ferma la musica.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun AudioPlayerScreen(items: List<FileEntry>, startIndex: Int, onClose: () -> Unit) {
+    val context = LocalContext.current
+    var controller by remember { mutableStateOf<MediaController?>(null) }
+    var title by remember(items) { mutableStateOf(items.getOrNull(startIndex)?.name.orEmpty()) }
+    var playing by remember { mutableStateOf(false) }
+
+    DisposableEffect(items) {
+        val app = context.applicationContext
+        val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+        val future = MediaController.Builder(app, token).buildAsync()
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                title = mediaItem?.mediaMetadata?.title?.toString().orEmpty()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                Toast.makeText(context, "Impossibile riprodurre questo file", Toast.LENGTH_SHORT).show()
+            }
+        }
+        future.addListener({
+            if (future.isCancelled) return@addListener
+            val c = try {
+                future.get()
+            } catch (e: Exception) {
+                Toast.makeText(context, "Impossibile avviare il lettore", Toast.LENGTH_SHORT).show()
+                return@addListener
+            }
+            c.addListener(listener)
+            val target = items.getOrNull(startIndex)?.path
+            // Se il brano scelto sta già suonando (lettore riaperto) non lo si fa ripartire da capo.
+            val alreadyOn = c.currentMediaItem?.mediaId == target &&
+                (c.playbackState == Player.STATE_READY || c.playbackState == Player.STATE_BUFFERING)
+            if (!alreadyOn) {
+                val list = items.map {
+                    MediaItem.Builder()
+                        .setMediaId(it.path)
+                        .setMediaMetadata(MediaMetadata.Builder().setTitle(it.name).build())
+                        .build()
+                }
+                c.setMediaItems(list, startIndex, 0L)
+                c.prepare()
+                c.play()
+            }
+            title = items.getOrNull(startIndex)?.name.orEmpty()
+            playing = c.isPlaying
+            controller = c
+        }, ContextCompat.getMainExecutor(context))
+        onDispose {
+            // Si stacca solo il controller: la musica la ferma il pulsante indietro, non la chiusura della schermata.
+            controller?.removeListener(listener)
+            controller = null
+            MediaController.releaseFuture(future)
+        }
+    }
+
+    val close = {
+        controller?.run {
+            stop()
+            clearMediaItems()
+        }
+        onClose()
+    }
+    BackHandler { close() }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = true
+                    // Per la musica i controlli restano sempre visibili.
+                    controllerShowTimeoutMs = 0
+                    controllerHideOnTouch = false
+                    setRepeatToggleModes(RepeatModeUtil.REPEAT_TOGGLE_MODE_ONE)
+                }
+            },
+            update = {
+                if (it.player !== controller) it.player = controller
+                // Schermo acceso finché suona ed è visibile; in pausa torna il normale standby.
+                it.keepScreenOn = playing
             }
         )
-        if (!isVideo) {
-            Image(
-                imageVector = AudioPageIcon,
-                contentDescription = null,
-                modifier = Modifier.align(Alignment.Center).size(width = 96.dp, height = 120.dp)
-            )
-        }
-        ViewerBar(title = title, onClose = onClose, modifier = Modifier.align(Alignment.TopCenter))
+        // Sopra il centro, per non coprire i pulsanti di riproduzione.
+        Image(
+            imageVector = AudioPageIcon,
+            contentDescription = null,
+            modifier = Modifier.align(BiasAlignment(0f, -0.5f)).size(width = 96.dp, height = 120.dp)
+        )
+        ViewerBar(title = title, onClose = { close() }, modifier = Modifier.align(Alignment.TopCenter))
     }
 }

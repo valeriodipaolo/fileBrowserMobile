@@ -298,12 +298,8 @@ private fun Browser(resumeTick: Int) {
     if (viewing != null) {
         when (viewing.kind) {
             FileCategory.IMAGES -> ImageViewer(viewing.items, viewing.start, onClose = { viewer = null })
-            else -> MediaPlayerScreen(
-                viewing.items,
-                viewing.start,
-                isVideo = viewing.kind == FileCategory.VIDEO,
-                onClose = { viewer = null }
-            )
+            FileCategory.VIDEO -> VideoPlayerScreen(viewing.items, viewing.start, onClose = { viewer = null })
+            else -> AudioPlayerScreen(viewing.items, viewing.start, onClose = { viewer = null })
         }
         return
     }
